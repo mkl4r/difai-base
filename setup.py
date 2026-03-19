@@ -11,7 +11,7 @@ setup(
    license='LICENSE',
    python_requires='>=3.11',
    install_requires=[
-       "numpy", "optax", "tqdm", "pyyaml", "matplotlib"
+       "numpy", "optax", "tqdm", "pyyaml", "matplotlib", "seaborn", "ipykernel", "pandas",  "scikit-learn"
    ],
    extras_require={
     "gpu": ["jax[cuda13]"],

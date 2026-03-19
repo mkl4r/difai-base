@@ -7,7 +7,7 @@ from jax.scipy.linalg import block_diag
 import optax
 from tqdm import tqdm
 import numpy as np
-from difai.aif_tools_jax import unscented, unscented_jax_n, softmax_jax, kl_jax, kl_normal_normal, gen_fixed_plans, refactor_noise_params, load_yaml_file
+from difai.aif_tools_jax import unscented, unscented_jax_n, softmax_jax, kl_jax, kl_normal_normal, gen_fixed_plans, refactor_noise_params, load_yaml_file, e_q_logp_gaussian
 from pathlib import Path
 from jax.debug import print as jaxprint
 
@@ -114,7 +114,7 @@ class AIF_Agent:
         self.params['dim_noise'] = dim_noise
         self.params['noise_params'] = noise_params  # Refactored Dictionary with noise parameters
         
-        self.params['non_negative_sys_params'] = self.generative_model.non_negative_sys_params
+        self.params['non_negative_sys_params'] = jnp.array(self.generative_model.non_negative_sys_params)
         self.params.update(noise_params)  # Add noise parameters to the agent parameters to identify applied noise
 
         self._get_observation_complete = generative_model._get_observation_complete # function obtaining the deterministic observation, i.e., o = g(s)
@@ -227,6 +227,12 @@ class AIF_Agent:
             self.params["fixed_plans"] = gen_fixed_plans(self.params["a_lims"], self.params["horizon"], self.params["dim_action"], self.params["n_plans"], uniform=(self.params["use_fixed_plans"]=='uniform'))
             self.params['n_plans'] = self.params["fixed_plans"].shape[0]
 
+        self.params["use_observation_indices"] = None
+        if self.params["exclude_observation_indices"]:
+            self.params["use_observation_indices"] = []
+            for group in self.params["exclude_observation_indices"]:
+                self.params["use_observation_indices"].append(jnp.array(jnp.arange(self.params['dim_observation']))[~jnp.isin(jnp.arange(self.params['dim_observation']), jnp.array(group))])
+
 
         # Make sure everything is at least 1d/2d
         self.params["initial_belief_state"][0] = jnp.atleast_1d(self.params["initial_belief_state"][0])
@@ -235,6 +241,10 @@ class AIF_Agent:
         self.params["initial_belief_sys"][1] = jnp.atleast_2d(self.params["initial_belief_sys"][1])
         self.params["initial_belief_noise"][0] = jnp.atleast_1d(self.params["initial_belief_noise"][0])
         self.params["initial_belief_noise"][1] = jnp.atleast_2d(self.params["initial_belief_noise"][1])
+
+        if self.params["action_prior"] is not None:
+            self.params["action_prior"][0] = jnp.atleast_1d(self.params["action_prior"][0])
+            self.params["action_prior"][1] = jnp.atleast_2d(self.params["action_prior"][1])
 
         self.reset()   
         
@@ -268,13 +278,17 @@ class AIF_Agent:
         self.update_belief_state_obs = jit(_lambda_update_belief_state_obs)
 
         # Planning
+        _lambda_calc_pragmatic_value = lambda belief_state, C_mean_samples: self._calc_pragmatic_value(belief_state,C_mean_samples=C_mean_samples, params=self.params)
         _lambda_sample_preference_distributions = lambda belief_state_prior, belief_sys_params_prior, key: self._sample_preference_distributions(belief_state_prior, belief_sys_params_prior, self.params, key)
         self.sample_preference_distributions = jit(_lambda_sample_preference_distributions)
-        _lambda_calc_nefe = lambda pi, C_mean_samples, belief_state_prior, belief_noise_prior, belief_sys_params_prior, key: self._calc_nefe(pi, C_mean_samples, belief_state_prior, belief_noise_prior, belief_sys_params_prior, _lambda_update_belief_state_obs, _lambda_update_belief_state, self._get_observation_complete, self._calc_pragmatic_value, _lambda_sample_obs_noise_params, self.params, key)
+        _lambda_calc_nefe = lambda pi, C_mean_samples, belief_state_prior, belief_noise_prior, belief_sys_params_prior, key: self._calc_nefe(pi, C_mean_samples, belief_state_prior, belief_noise_prior, belief_sys_params_prior, _lambda_update_belief_state_obs, _lambda_update_belief_state, self._get_observation_complete, _lambda_calc_pragmatic_value, _lambda_sample_obs_noise_params, self.params, key)
         self.calc_nefe = jit(_lambda_calc_nefe)
 
         self.select_action = jit(lambda belief_state, belief_noise, belief_sys, key=None:
-                                self._select_action(belief_state, belief_noise, belief_sys, _lambda_update_belief_state_obs, _lambda_update_belief_state, self._get_observation_complete, self._calc_pragmatic_value, _lambda_sample_obs_noise_params, _lambda_sample_preference_distributions, _lambda_calc_nefe, self.params, key))
+                                self._select_action(belief_state, belief_noise, belief_sys, _lambda_update_belief_state_obs, _lambda_update_belief_state, self._get_observation_complete, _lambda_calc_pragmatic_value, _lambda_sample_obs_noise_params, _lambda_sample_preference_distributions, _lambda_calc_nefe, self.params, key))
+    
+        self.select_action_AD = jit(lambda belief_state, belief_noise, belief_sys, warm_start_plan=None, key=None: self._select_action_AD(belief_state, belief_noise, belief_sys, warm_start_plan, _lambda_sample_preference_distributions, _lambda_calc_nefe, self.params, key))
+    
     def reset(self):
         # initialize belief
         self.belief_state = self.params["initial_belief_state"]
@@ -432,6 +446,9 @@ class AIF_Agent:
         use_complete_ukf = params['use_complete_ukf']
         has_motor_noise = 'signal_dependent_noise' in params or 'constant_motor_noise' in params
         exp_normal_sys_params = params['exp_normal_sys_params']
+        grouped_state_updates = params['grouped_state_updates']
+        
+
 
         if not has_motor_noise:
             # System dynamics
@@ -440,6 +457,8 @@ class AIF_Agent:
                 sys = ssys[dim_state:]
                 if exp_normal_sys_params:
                     sys = jnp.exp(sys)
+                if len(params['non_negative_sys_params']) > 0:
+                    sys = sys.at[params['non_negative_sys_params']].set(jnp.maximum(sys[params['non_negative_sys_params']], 0.0))
 
                 s_new, _ = sample_s1_given_s_a_d_sys(s,a,None,sys)
                 return jnp.hstack([s_new, sys])
@@ -530,10 +549,19 @@ class AIF_Agent:
             new_cov = (jnp.nan_to_num(sample_states)-new_mean).T @ (jnp.nan_to_num(sample_states)-new_mean) / ((n_samples_a_combine-jnp.isnan(sample_states).any(axis=1).sum())-1)
             belief_state = [new_mean, new_cov]
 
+        if grouped_state_updates:
+            # Reconstruct block-diagonal covariance matrix
+            new_cov = jnp.zeros_like(ukf_cov)
+            for indices in grouped_state_updates:
+                indices = jnp.array(indices)
+                new_cov = new_cov.at[jnp.ix_(indices, indices)].set(ukf_cov[jnp.ix_(indices, indices)])
+            ukf_cov = new_cov
+
         # Add small value to diagonal to ensure spd
         ukf_cov = belief_state[1]
         ukf_cov += jnp.diag(jnp.ones(dim_belief)*EPS)
         belief_state = [belief_state[0], ukf_cov]
+
 
         return belief_state, belief_states
     
@@ -559,6 +587,7 @@ class AIF_Agent:
         state_scaling = params['state_scaling']
         grouped_state_updates = params['grouped_state_updates']
         exclude_observation_indices = params['exclude_observation_indices']
+        use_observation_indices = params["use_observation_indices"]
 
         # Sample system parameters
         key, use_key = random.split(key)
@@ -568,7 +597,7 @@ class AIF_Agent:
         key, use_key = random.split(key)
         _, sample_observation_var =  sample_obs_noise_params(belief_noise, n_samples_o, use_key)
 
-        def update_belief_single_group(prior_mean, prior_cov, tril_indices, mean_indices, cov_indices, state_scaling, lr_o, exclude_observation_indices, key):
+        def update_belief_single_group(prior_mean, prior_cov, tril_indices, mean_indices, cov_indices, state_scaling, lr_o, use_observation_indices_group, key):
             dim_belief = len(prior_mean)
             # Normalise state
             if state_scaling is not None:
@@ -579,10 +608,9 @@ class AIF_Agent:
                 prior_cov = prior_cov * cov_scaling**(-1)
 
             if exclude_observation_indices is not None:
-                use_observation_indices = jnp.array([i for i in range(dim_observation) if i not in exclude_observation_indices])
-                o_used = o[use_observation_indices]
-                sample_observation_var_used = sample_observation_var[:, use_observation_indices]
-                dim_observation_used = use_observation_indices.shape[0]
+                o_used = o[use_observation_indices_group]
+                sample_observation_var_used = sample_observation_var[:, use_observation_indices_group]
+                dim_observation_used = use_observation_indices_group.shape[0]
             else:
                 o_used = o
                 sample_observation_var_used = sample_observation_var
@@ -617,8 +645,8 @@ class AIF_Agent:
                 # Get observations from these states
                 sample_observations = jnp.apply_along_axis(lambda xsys: get_observation_complete(xsys[:dim_state], *xsys[dim_state:]), 1, jnp.hstack([sample_states[:,:dim_state], sample_sys])) # sampled observations
 
-                if exclude_observation_indices is not None:
-                    sample_observations = sample_observations[:, use_observation_indices]
+                if use_observation_indices_group is not None:
+                    sample_observations = sample_observations[:, use_observation_indices_group]
 
                 def nll_single(o_var):
                     s_o = o_var[:dim_observation_used]
@@ -692,12 +720,12 @@ class AIF_Agent:
                     group_state_scaling = state_scaling[mean_indices]
                 else:
                     group_state_scaling = None
-                if exclude_observation_indices is not None:
-                    exclude_observation_indices_group = exclude_observation_indices[gix]
+                if use_observation_indices is not None:
+                    use_observation_indices_group = use_observation_indices[gix]
                 else:
-                    exclude_observation_indices_group = None
+                    use_observation_indices_group = None
                 key, use_key = random.split(key)
-                group_posterior, group_ll = update_belief_single_group(prior_mean, prior_cov, tril_indices, mean_indices, cov_indices, group_state_scaling, lr_o_group, exclude_observation_indices_group, use_key)
+                group_posterior, group_ll = update_belief_single_group(prior_mean, prior_cov, tril_indices, mean_indices, cov_indices, group_state_scaling, lr_o_group, use_observation_indices_group, use_key)
                 posterior_mean = posterior_mean.at[mean_indices].set(group_posterior[0])
                 posterior_cov = posterior_cov.at[cov_indices].set(group_posterior[1])
                 lls = lls.at[gix, :].set(group_ll)
@@ -718,11 +746,23 @@ class AIF_Agent:
 
     
     @staticmethod
-    def _calc_pragmatic_value(belief_state, C, params):
+    def _calc_pragmatic_value(belief_state, C_mean_samples, params):
+        C = params["C"]
         C_index = params['C_index']
-        marginal_theta = [belief_state[0][C_index], jnp.sqrt(belief_state[1][C_index,C_index])]
-        dist = kl_normal_normal(*marginal_theta, *C)
-        return -dist
+        sys_dependent_C = params['sys_dependent_C']
+        state_dependent_C = params['state_dependent_C']
+
+        cov_indices = jnp.ix_(C_index, C_index)
+        marginal_theta = [belief_state[0][C_index], belief_state[1][cov_indices]]
+        # marginal_theta = [belief_state[0][C_index], jnp.sqrt(belief_state[1][C_index,C_index])]
+        if sys_dependent_C is not None or state_dependent_C is not None:
+            pragmatic = jnp.mean(jnp.apply_along_axis(lambda C_mean: e_q_logp_gaussian(*marginal_theta, C_mean, C[1]), 1, C_mean_samples))
+        else:
+            jaxprint("Using non-sampled pragmatic value")
+            pragmatic = e_q_logp_gaussian(*marginal_theta, *C)
+
+        # dist = kl_normal_normal(*marginal_theta, *C)
+        return pragmatic #-dist
     
 
     @staticmethod
@@ -872,7 +912,7 @@ class AIF_Agent:
             elif not use_observation_preference:
                 # Use state-based preference distribution
                 # Do I like being there?
-                pragmatic = _calc_pragmatic_value(belief_state_pred, C=C, params=params)
+                pragmatic = _calc_pragmatic_value(belief_state_pred, C_mean_samples=C_mean_samples)
                 nefe += scale_pragmatic_value * pragmatic
 
             # concatenate expected free energy across future time steps
@@ -962,11 +1002,73 @@ class AIF_Agent:
         pragmatics_plan = pragmatics[plani]
         info_gain_plan = info_gains[plani]
         return sel_plan, nefe_plan, pragmatics_plan, info_gain_plan, plans, nefes, pragmatics, info_gains
-
-class IAIF_Agent(AIF_Agent):
-    ''' Class to implement an Intermittent Active Inference agent
-    '''
     
+    @staticmethod
+    def _select_action_AD(belief_state_prior, belief_noise_prior, belief_sys_params_prior, initial_plan, sample_preference_distributions, calc_nefe, params, key):
+        lr_o_AD = params['lr_o_AD']
+        n_steps_AD = params['n_steps_AD']
+
+        # Sample preference distributions
+        key, use_key = random.split(key)
+        C_mean_samples = sample_preference_distributions(belief_state_prior, belief_sys_params_prior, use_key)
+        
+        # Create nefe function with fixed belief
+        key, use_key = random.split(key)
+        _calc_nefe_fix_beliefs = lambda pi: calc_nefe(pi, C_mean_samples, belief_state_prior, belief_noise_prior, belief_sys_params_prior, use_key)
+
+        def lossfct(opt_params):
+            
+            nefe, _, _ = _calc_nefe_fix_beliefs(opt_params)
+
+            loss = -nefe.mean()
+
+            return loss
+        # loss, grads = value_and_grad(lossfct)(opt_params)
+
+        optimizer = optax.rmsprop(learning_rate=lr_o_AD, eps=EPS)
+        # optimizer = optax.adam(learning_rate=lr_o_AD)
+        # optimizer = optax.noisy_sgd(learning_rate=lr_o_AD)
+
+
+        def train_step(opt_state, opt_params):
+            loss, grads = value_and_grad(lossfct)(opt_params)
+
+            ### optax
+            updates, opt_state = optimizer.update(grads, opt_state)
+            opt_params = optax.apply_updates(opt_params, updates)
+
+            return loss, opt_state, opt_params
+
+        def body_fun(i, carry):
+            opt_state = carry[1]
+            opt_params = carry[2]
+            loss, opt_state, opt_params = train_step(opt_state, opt_params)
+            return (carry[0].at[i].set(loss), opt_state, opt_params)
+
+        opt_params = initial_plan
+        # if warm_start_plan is not None:
+        #     opt_params = warm_start_plan
+        # else:
+        #     key, use_key = random.split(key)
+        #     opt_params = random.multivariate_normal(key=use_key,mean=action_prior[0], cov=action_prior[1], shape=(horizon))
+        opt_state = optimizer.init(opt_params)
+
+        # # Check initial loss and gradients
+        # loss, grads = value_and_grad(lossfct)(opt_params)
+        # print("Initial opt_params:", opt_params)
+        # print("Initial loss:", loss)
+        # print("Initial gradients:", grads)
+
+        ### Run optimization loop
+        # opt_result = fori_loop(0, 50, body_fun, (jnp.zeros((50,)), opt_state, opt_params))
+        opt_result = fori_loop(0, n_steps_AD, body_fun, (jnp.zeros((n_steps_AD,)), opt_state, opt_params))
+
+        losses = opt_result[0]
+        opt_params = opt_result[2]
+
+        return opt_params, losses
+
+
 
 class AIF_Simulation:
     ''' Class to run Active Inference simulations with a given agent and generative process
@@ -1136,7 +1238,7 @@ class AIF_Simulation:
                 break
         return bb, xx, oo, aa, aa_applied, lll
     
-    def run_aif_perceptual_delay(self, numsteps=100, break_criteria=None, reset=True, sys_belief_after_rt=None, key=random.key(42)):
+    def run_aif_perceptual_delay(self, numsteps=100, break_criteria=None, reset=True, sys_belief_after_rt=None, use_AD=False, use_warmstart=False, key=random.key(42)):
         agent = self.agent
 
         reaction_time_steps = int(agent.params['reaction_time']//agent.dt)
@@ -1145,6 +1247,18 @@ class AIF_Simulation:
 
         action_buffer = jnp.zeros((reaction_time_steps, agent.params['dim_action']))
         observation_buffer = jnp.zeros((reaction_time_steps, agent.params['dim_observation']))
+
+        if use_AD:
+            action_prior = agent.params['action_prior']
+            horizon = agent.params['horizon']
+            key, use_key = random.split(key)
+            if action_prior is not None:
+                initial_plan = random.multivariate_normal(key=use_key,mean=action_prior[0], cov=action_prior[1], shape=(horizon))
+            elif agent.params['a_lims'] is not None:
+                initial_plan = random.uniform(key=use_key, shape=(horizon, agent.params['dim_action']), minval=agent.params['a_lims'][0], maxval=agent.params['a_lims'][1])
+            else:
+                raise ValueError("For AD, either action_prior or a_lims must be specified in agent parameters.")
+            
 
         if reset:
             self.reset()
@@ -1180,7 +1294,29 @@ class AIF_Simulation:
 
             # Select action as usual
             key, use_key = random.split(key)
-            sel_plan, nefe_plan, pragmatic_plan, info_gain_plan, plans, nefes, pragmatics, info_gains = agent.select_action(belief_state_after_rt, agent.belief_noise, agent.belief_sys, key=use_key)
+            if use_AD:
+                sel_plan, nefe_plan = agent.select_action_AD(belief_state_after_rt, agent.belief_noise, agent.belief_sys, initial_plan, key=use_key)
+                #nefe_plan, pragmatic_plan, info_gain_plan = agent._calc_nefe(sel_plan, belief_state_after_rt, agent.belief_noise, agent.belief_sys, key=use_key)
+                # nefe_plan = None
+                pragmatic_plan = None
+                info_gain_plan = None
+                plans = None
+                nefes = None
+                pragmatics = None
+                info_gains = None
+
+                # Update warmstart plan for next step
+                if use_warmstart:
+                    key, use_key = random.split(key)
+                    if action_prior is not None:
+                        initial_plan = jnp.vstack([sel_plan[1:], random.multivariate_normal(key=use_key, mean=action_prior[0], cov=action_prior[1]).reshape(1, agent.params['dim_action'])])
+                    else:
+                        initial_plan = jnp.vstack([sel_plan[1:], random.uniform(key=use_key, shape=(1, agent.params['dim_action']), minval=agent.params['a_lims'][0], maxval=agent.params['a_lims'][1])])
+                else:
+                    key, use_key = random.split(key)
+                    initial_plan = random.multivariate_normal(key=use_key,mean=action_prior[0], cov=action_prior[1], shape=(horizon))
+            else:   
+                sel_plan, nefe_plan, pragmatic_plan, info_gain_plan, plans, nefes, pragmatics, info_gains = agent.select_action(belief_state_after_rt, agent.belief_noise, agent.belief_sys, key=use_key)
             a_new = sel_plan[0]
 
             # Make system step

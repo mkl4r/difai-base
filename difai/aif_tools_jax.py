@@ -5,6 +5,7 @@ from functools import partial
 from jax.lax import fori_loop
 import numpy as np
 import yaml
+from jax.scipy.linalg import solve_triangular
 
 EPSILON = 1e-12
 
@@ -224,3 +225,46 @@ def load_yaml_file(path):
         return {}
     except yaml.YAMLError as e:
         raise ValueError(f"Error parsing YAML file '{path}': {e}")
+    
+
+def e_q_logp_gaussian(mu_q, Sigma_q, mu_p, Sigma_p):
+    """
+    Compute E_Q[log P(y)] where
+      Q(y) = N(mu_q, Sigma_q)
+      P(y) = N(mu_p, Sigma_p)
+
+    Args:
+        mu_q:   (d,) mean of Q
+        Sigma_q:(d,d) covariance of Q
+        mu_p:   (d,) mean of P
+        Sigma_p:(d,d) covariance of P (SPD)
+
+    Returns:
+        Scalar E_Q[log P(y)].
+    """
+    d = mu_q.shape[-1]
+
+    # Cholesky of Sigma_p: Sigma_p = L L^T, L lower triangular
+    L = jnp.linalg.cholesky(Sigma_p)
+
+    # log |Sigma_p| = 2 * sum(log(diag(L)))
+    logdet_Sigma_p = 2.0 * jnp.sum(jnp.log(jnp.diag(L)))
+
+    # Mean term: (mu_q - mu_p)^T Sigma_p^{-1} (mu_q - mu_p)
+    v = mu_q - mu_p                      # (d,)
+    z = solve_triangular(L, v, lower=True)  # solves L z = v
+    quad_mean = jnp.dot(z, z)            # ||z||^2
+
+    # Trace term: tr(Sigma_p^{-1} Sigma_q)
+    # Solve L X = Sigma_q  -> X
+    X = solve_triangular(L, Sigma_q, lower=True)   # (d,d)
+    # Solve L^T Y = X -> Y = Sigma_p^{-1} Sigma_q
+    Y = solve_triangular(L.T, X, lower=False)      # (d,d)
+    trace_term = jnp.trace(Y)
+
+    return -0.5 * (
+        d * jnp.log(2.0 * jnp.pi)
+        + logdet_Sigma_p
+        + trace_term
+        + quad_mean
+    )
