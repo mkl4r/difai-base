@@ -22,14 +22,14 @@ The framework is built on JAX for high-performance computation with automatic di
 
 ## Installation
 
-We recommend using a fresh virtual environment with Python>=3.11. For the best performance, we recommend using a CUDA supported GPU and installing difai with the "\[gpu\]" add-on.
+We recommend using a fresh virtual environment with Python>=3.11. For the best performance, we recommend using a CUDA 13 supported GPU and installing difai with the "\[gpu\]" add-on.
 
 ```bash
 git clone https://github.com/mkl4r/difai-base.git
 cd difai-base
 ```
 
-### With GPU Support (recommended)
+### With GPU Support (recommended) [CUDA 13]
 
 ```bash
 pip install -e ".[gpu]"
@@ -46,6 +46,12 @@ pip install -e ".[tpu]"
 ```bash
 pip install -e ".[cpu]"
 ```
+
+### With GPU Support [CUDA 12]
+```bash
+pip install -e ".[cuda12]"
+```
+
 
 ## Quick Start
 

@@ -192,6 +192,7 @@ def create_fixed_actions(a_lims, dim_action, num_actions_per_dim, uniform=True):
 def refactor_noise_params(noise_params):
     noise_id = 0
     dim_noise = 0
+    noise_params_refactored = {}
     for (noise_name, noise_setting) in noise_params.items():
         assert 'id' in noise_setting.keys(), f"Noise parameter for '{noise_name}' does not contain an 'id' key defining the index/indices of the corresponding noise."
         try:
@@ -199,21 +200,21 @@ def refactor_noise_params(noise_params):
         except TypeError:
             num_noise_values = 1
         if num_noise_values > 1:
-            noise_params[noise_name] = [np.array([index for index in range(noise_id, noise_id + num_noise_values)]), noise_setting['id']]
+            noise_params_refactored[noise_name] = [np.array([index for index in range(noise_id, noise_id + num_noise_values)]), noise_setting['id']]
         else:
-            noise_params[noise_name] = [jnp.atleast_1d(noise_id)] + [jnp.atleast_1d(noise_setting['id'])]
+            noise_params_refactored[noise_name] = [jnp.atleast_1d(noise_id)] + [jnp.atleast_1d(noise_setting['id'])]
 
         if 'value' in noise_setting.keys():
             # Noise settings for generative process
             if num_noise_values > 1:
-                noise_params[noise_name].append(noise_setting['value'])
+                noise_params_refactored[noise_name].append(noise_setting['value'])
             else:
                 dim_noise += 1
-                noise_params[noise_name].append(jnp.atleast_1d(noise_setting['value']))
+                noise_params_refactored[noise_name].append(jnp.atleast_1d(noise_setting['value']))
         dim_noise += num_noise_values
         noise_id += num_noise_values
        
-    return noise_params, dim_noise
+    return noise_params_refactored, dim_noise
 
 # Load data from a YAML file
 def load_yaml_file(path):

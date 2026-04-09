@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
    name='difai',
-   version='1.0',
+   version='1.1',
    author='Markus Klar',
    author_email='markus.klar@glasgow.ac.uk',
    packages=['difai'],
@@ -17,5 +17,6 @@ setup(
     "gpu": ["jax[cuda13]"],
     "tpu": ["jax[tpu]"],
     "cpu": ["jax"],
+    "cuda12": ["jax[cuda12]"],
     },
 )

@@ -107,16 +107,19 @@ class AIF_Agent:
         self.params['dim_action'] = self.generative_model.dim_action
         # Noise settings
         if noise_params is not None:
-            noise_params, dim_noise = refactor_noise_params(noise_params)
+            noise_params_refactored, dim_noise = refactor_noise_params(noise_params)
         else:
-            noise_params = {}
+            noise_params_refactored = {}
             dim_noise = 0
-        self.params['dim_noise'] = dim_noise
-        self.params['noise_params'] = noise_params  # Refactored Dictionary with noise parameters
-        
-        self.params['non_negative_sys_params'] = jnp.array(self.generative_model.non_negative_sys_params)
-        self.params.update(noise_params)  # Add noise parameters to the agent parameters to identify applied noise
 
+        self.params['dim_noise'] = dim_noise
+        self.params['noise_params'] = noise_params_refactored  # Refactored Dictionary with noise parameters
+        
+        if 'non_negative_sys_params' in self.params:
+            self.params['non_negative_sys_params'] = jnp.array(self.generative_model.non_negative_sys_params)
+        else:
+            self.params['non_negative_sys_params'] = jnp.array([])
+        self.params.update(noise_params_refactored)  # Add noise parameters to the agent parameters to identify applied noise
         self._get_observation_complete = generative_model._get_observation_complete # function obtaining the deterministic observation, i.e., o = g(s)
         
     def set_params_with_defaults(self, **kwargs):
@@ -237,10 +240,12 @@ class AIF_Agent:
         # Make sure everything is at least 1d/2d
         self.params["initial_belief_state"][0] = jnp.atleast_1d(self.params["initial_belief_state"][0])
         self.params["initial_belief_state"][1] = jnp.atleast_2d(self.params["initial_belief_state"][1])
-        self.params["initial_belief_sys"][0] = jnp.atleast_1d(self.params["initial_belief_sys"][0])
-        self.params["initial_belief_sys"][1] = jnp.atleast_2d(self.params["initial_belief_sys"][1])
-        self.params["initial_belief_noise"][0] = jnp.atleast_1d(self.params["initial_belief_noise"][0])
-        self.params["initial_belief_noise"][1] = jnp.atleast_2d(self.params["initial_belief_noise"][1])
+        if self.params["initial_belief_sys"] is not None:
+            self.params["initial_belief_sys"][0] = jnp.atleast_1d(self.params["initial_belief_sys"][0])
+            self.params["initial_belief_sys"][1] = jnp.atleast_2d(self.params["initial_belief_sys"][1])
+        if self.params["initial_belief_noise"] is not None:
+            self.params["initial_belief_noise"][0] = jnp.atleast_1d(self.params["initial_belief_noise"][0])
+            self.params["initial_belief_noise"][1] = jnp.atleast_2d(self.params["initial_belief_noise"][1])
 
         if self.params["action_prior"] is not None:
             self.params["action_prior"][0] = jnp.atleast_1d(self.params["action_prior"][0])
@@ -368,7 +373,10 @@ class AIF_Agent:
             a: aplied action with noise
         '''
         a = _apply_control_noise_given_d(a, d)
-        noise_realisation = None
+        if 'prob_dynamics' in params['noise_params'] and params['noise_params']['prob_dynamics'] is not None:
+            noise_realisation = d[params['noise_params']['prob_dynamics'][0]]
+        else:
+            noise_realisation = None
         return dynamics_total(s, a, dt, noise_realisation, None, *sys), a #    
 
     @staticmethod
@@ -445,12 +453,13 @@ class AIF_Agent:
         n_samples_a_noise_sys = params['n_samples_a_noise_sys']
         use_complete_ukf = params['use_complete_ukf']
         has_motor_noise = 'signal_dependent_noise' in params or 'constant_motor_noise' in params
+        has_prob_dynamics = 'prob_dynamics' in params['noise_params']
         exp_normal_sys_params = params['exp_normal_sys_params']
         grouped_state_updates = params['grouped_state_updates']
         
 
 
-        if not has_motor_noise:
+        if not has_motor_noise and not has_prob_dynamics:
             # System dynamics
             def sysfn(ssys):
                 s = ssys[:dim_state]
@@ -758,7 +767,7 @@ class AIF_Agent:
         if sys_dependent_C is not None or state_dependent_C is not None:
             pragmatic = jnp.mean(jnp.apply_along_axis(lambda C_mean: e_q_logp_gaussian(*marginal_theta, C_mean, C[1]), 1, C_mean_samples))
         else:
-            jaxprint("Using non-sampled pragmatic value")
+            #jaxprint("Using non-sampled pragmatic value")
             pragmatic = e_q_logp_gaussian(*marginal_theta, *C)
 
         # dist = kl_normal_normal(*marginal_theta, *C)
@@ -787,6 +796,8 @@ class AIF_Agent:
         C = params["C"]
         C_index = params['C_index']
 
+        #jaxprint("C_mean_samples: {x}", x=C_mean_samples)
+
         if use_ukf_obs_pref:
             def obsfn(xs):
                 s = xs[:dim_state]
@@ -813,6 +824,8 @@ class AIF_Agent:
             for _ in range(multistep):
                 key, use_key = random.split(key)
                 belief_state_pred, _ = _update_belief_a(belief_state_pred, belief_noise, belief_sys, a=a, key=use_key) 
+
+            #jaxprint("belief_state_pred: {x}", x=belief_state_pred)
 
             if use_info_gain or use_observation_preference:
                 if use_observation_preference:
@@ -854,6 +867,8 @@ class AIF_Agent:
 
                     # Do I like observing this?
                     oo_pref = oo_halluzinated[:,C_index]
+                    #jaxprint("oo_pref: {x}", x=oo_pref)
+
                     if sys_dependent_C is not None or state_dependent_C is not None:
                         pragmatic =  jnp.mean(jnp.apply_along_axis(lambda C_mean: logpdf(oo_pref, C_mean, C[1]).mean(), 1, C_mean_samples))
                     else:
@@ -946,7 +961,7 @@ class AIF_Agent:
         if state_dependent_C is not None:
             key, use_key = random.split(key)
             sample_state_for_C = random.multivariate_normal(use_key, belief_state_prior[0], belief_state_prior[1], shape=(n_samples_obs_pref_s,))
-            
+            #jaxprint("sample_state_for_C: {x}", x=sample_state_for_C)
             for i in range(n_samples_obs_pref_s):
                 C_mean_samples = C_mean_samples.at[i, state_dependent_C[0]].set(sample_state_for_C[i, state_dependent_C[1]])    
         return C_mean_samples
@@ -1023,12 +1038,8 @@ class AIF_Agent:
             loss = -nefe.mean()
 
             return loss
-        # loss, grads = value_and_grad(lossfct)(opt_params)
-
+        
         optimizer = optax.rmsprop(learning_rate=lr_o_AD, eps=EPS)
-        # optimizer = optax.adam(learning_rate=lr_o_AD)
-        # optimizer = optax.noisy_sgd(learning_rate=lr_o_AD)
-
 
         def train_step(opt_state, opt_params):
             loss, grads = value_and_grad(lossfct)(opt_params)
@@ -1046,28 +1057,15 @@ class AIF_Agent:
             return (carry[0].at[i].set(loss), opt_state, opt_params)
 
         opt_params = initial_plan
-        # if warm_start_plan is not None:
-        #     opt_params = warm_start_plan
-        # else:
-        #     key, use_key = random.split(key)
-        #     opt_params = random.multivariate_normal(key=use_key,mean=action_prior[0], cov=action_prior[1], shape=(horizon))
         opt_state = optimizer.init(opt_params)
 
-        # # Check initial loss and gradients
-        # loss, grads = value_and_grad(lossfct)(opt_params)
-        # print("Initial opt_params:", opt_params)
-        # print("Initial loss:", loss)
-        # print("Initial gradients:", grads)
-
         ### Run optimization loop
-        # opt_result = fori_loop(0, 50, body_fun, (jnp.zeros((50,)), opt_state, opt_params))
         opt_result = fori_loop(0, n_steps_AD, body_fun, (jnp.zeros((n_steps_AD,)), opt_state, opt_params))
 
         losses = opt_result[0]
         opt_params = opt_result[2]
 
         return opt_params, losses
-
 
 
 class AIF_Simulation:
@@ -1077,7 +1075,7 @@ class AIF_Simulation:
         self.agent = agent
         self.generative_process = generative_process
         self.noise_params = {}
-        if noise_params is not None:
+        if noise_params is not None and len(noise_params) > 0:
             noise_params, _ = refactor_noise_params(noise_params)
             self.noise_params.update(noise_params)
         self.dim_actions = self.generative_process.dim_action
@@ -1165,10 +1163,21 @@ class AIF_Simulation:
         '''
         key, use_key = random.split(key)
         a_applied = self.apply_control_noise(a, use_key)
-        self.generative_process.step(u=a_applied) # forward generative process
+
+        if 'prob_dynamics' in self.noise_params.keys():
+            # Sample noise for probabilistic dynamics
+            noise_id = self.noise_params['prob_dynamics'][0]
+            noise_std = jnp.exp(self.noise_params['prob_dynamics'][1])
+            key, use_key = random.split(key)
+            random_realisation = random.multivariate_normal(use_key, jnp.zeros((len(noise_id),)), jnp.diag(jnp.square(noise_std)))
+        else:
+            random_realisation = None
+        self.generative_process.step(u=a_applied, random_realisation=random_realisation, key=use_key) # forward generative process
+
+        key, use_key = random.split(key)
         if debug:
-            return self.sample_o(key), self.generative_process.x, a_applied
-        return self.sample_o(key) # return observation 
+            return self.sample_o(use_key), self.generative_process.x, a_applied
+        return self.sample_o(use_key) # return observation 
     
     def change_noise_params(self, noise_params):
         ''' Function to change the parameters of the agent
